@@ -79,7 +79,7 @@ let t = 0, speed = 0, dist = 0, score = 0, gems = 0, combo = 0, level = 1;
 let side = -1, px = 0, flipT = 1, lastFlip = -9, flips = 0;
 let fever = 0, feverT = 0, shake = 0, deathT = 0, newBest = false, hue = 200;
 let obs = [], gemList = [], parts = [], pops = [], trail = [], stars = [];
-let nextSpawn = 0, lastPattern = '', overTapLock = 0, passedN = 0;
+let killer = null, nextSpawn = 0, lastPattern = '', overTapLock = 0, passedN = 0, bestCombo = 0, prevBest = 0;
 
 const laneOff = () => Math.min(W * 0.2, 82 * U);
 const laneX = s => W / 2 + s * laneOff();
@@ -90,52 +90,64 @@ for (let i = 0; i < 60; i++) stars.push({ x: Math.random(), y: Math.random(), z:
 
 function reset() {
   t = 0; dist = 0; score = 0; gems = 0; combo = 0; level = 1;
-  speed = 330 * U; side = -1; px = laneX(-1); flipT = 1; lastFlip = -9; flips = 0;
+  speed = 440 * U; side = -1; px = laneX(-1); flipT = 1; lastFlip = -9; flips = 0;
   fever = 0; feverT = 0; shake = 0; newBest = false; hue = 200;
   obs = []; gemList = []; parts = []; pops = []; trail = [];
-  nextSpawn = H * 0.45; lastPattern = ''; passedN = 0;
+  nextSpawn = H * 0.3; lastPattern = ''; passedN = 0; bestCombo = 0; prevBest = best;
 }
 
 // ---------- spawning ----------
-function gapFor() { return Math.max(150 * U, (225 - level * 8) * U); }
+function gapFor() { return Math.max(122 * U, (160 - (level - 1) * 5) * U); }
 function addBlock(y, s, opts = {}) {
-  obs.push(Object.assign({ y, side: s, h: (44 + Math.random() * 26) * U, passed: false, dead: false, mover: false, switched: false }, opts));
+  obs.push(Object.assign({ p: lastPattern, y, side: s, h: (40 + Math.random() * 18) * U, passed: false, dead: false, mover: false, fake: false, ghost: false, switched: false, reached: false }, opts));
 }
 function addGem(y, s) { gemList.push({ y, side: s, got: false, ph: Math.random() * 6 }); }
 
 function spawnPattern(y) {
-  // y is the top-of-screen spawn coordinate (negative = above screen)
+  // y is the spawn coordinate above the screen; patterns stack upward
   const g = gapFor();
-  const pool = ['single', 'single', 'zig', 'gemrun'];
-  if (level >= 2) pool.push('mover', 'zig');
-  if (level >= 3) pool.push('stair', 'mover');
-  if (level >= 4) pool.push('tight');
+  const pool = ['single', 'single', 'zig', 'zig'];
+  if (level >= 2) pool.push('mover', 'tight');
+  if (level >= 3) pool.push('ghost', 'stair', 'mover');
+  if (level >= 4) pool.push('fake', 'tight', 'ghost');
+  if (level >= 6) pool.push('fake', 'zig');
+  if (Math.random() < 0.08) pool.push('gemrun');
   let p = pool[(Math.random() * pool.length) | 0];
-  if (p === lastPattern && p !== 'single') p = 'single';
+  if (p === lastPattern && p !== 'single' && p !== 'zig') p = 'single';
   lastPattern = p;
   const s0 = Math.random() < 0.5 ? -1 : 1;
   let used = 0;
   switch (p) {
     case 'single':
-      addBlock(y, s0); if (Math.random() < 0.6) addGem(y, -s0); used = g; break;
+      addBlock(y, s0); if (Math.random() < 0.3) addGem(y, -s0); used = g; break;
     case 'zig': {
-      const n = 3 + Math.min(3, level >> 1);
-      for (let i = 0; i < n; i++) { const s = i % 2 ? -s0 : s0; addBlock(y - i * g, s); if (i % 2 === 0) addGem(y - i * g, -s); }
+      const n = 3 + Math.min(5, level >> 1) + ((Math.random() * 2) | 0);
+      for (let i = 0; i < n; i++) { const s = i % 2 ? -s0 : s0; addBlock(y - i * g, s); if (i === n - 1 && Math.random() < 0.5) addGem(y - i * g, -s); }
       used = n * g; break;
     }
     case 'gemrun':
-      addBlock(y, s0, { h: 160 * U });
-      for (let i = 0; i < 5; i++) addGem(y - 40 * U + i * 32 * U, -s0);
-      used = 160 * U + g; break;
+      addBlock(y, s0, { h: 150 * U });
+      for (let i = 0; i < 4; i++) addGem(y - 30 * U + i * 30 * U, -s0);
+      used = 150 * U + g; break;
     case 'mover':
-      addBlock(y, s0, { mover: true }); addGem(y - g * 0.5, s0); used = g * 1.3; break;
+      addBlock(y, s0, { mover: true, sw: (200 + Math.random() * 60) * U }); used = g * 1.35; break;
+    case 'fake':
+      // blinks like a mover... but might stay put
+      addBlock(y, s0, { mover: true, fake: Math.random() < 0.5, sw: (200 + Math.random() * 60) * U }); used = g * 1.35; break;
+    case 'ghost': {
+      const n = 2 + ((Math.random() * 3) | 0);
+      for (let i = 0; i < n; i++) addBlock(y - i * g * 1.05, Math.random() < 0.5 ? -1 : 1, { ghost: true });
+      used = (n - 1) * g * 1.05 + g * 1.1; break;
+    }
     case 'stair':
-      for (let i = 0; i < 3; i++) addBlock(y - i * g * 0.75, s0, { h: 50 * U });
-      addBlock(y - 1.5 * g - g, -s0); addGem(y - 1.5 * g * 0.75, -s0);
-      used = 1.5 * g + 2 * g; break;
-    case 'tight':
-      for (let i = 0; i < 4; i++) addBlock(y - i * g * 0.86, i % 2 ? -s0 : s0, { h: 40 * U });
-      used = 4 * g * 0.86; break;
+      for (let i = 0; i < 3; i++) addBlock(y - i * g * 0.7, s0, { h: 48 * U });
+      addBlock(y - 1.4 * g - g, -s0);
+      used = 1.4 * g + 2 * g; break;
+    case 'tight': {
+      const n = 4 + Math.min(3, level >> 2);
+      for (let i = 0; i < n; i++) addBlock(y - i * g * 0.84, i % 2 ? -s0 : s0, { h: 38 * U });
+      used = (n - 1) * g * 0.84 + g; break;
+    }
   }
   return used;
 }
@@ -224,7 +236,7 @@ function update(dt) {
   if (state !== 'play') { px = laneX(side); return; }
 
   // speed curve: quick ramp, then slow creep
-  const target = (330 + Math.min(level - 1, 12) * 32) * U;
+  const target = (440 + Math.min(level - 1, 11) * 30) * U;
   speed += (target - speed) * Math.min(1, dt * 1.5);
   const sp = speed * (feverT > 0 ? 1.35 : 1);
   const dy = sp * dt;
@@ -252,21 +264,21 @@ function update(dt) {
   for (const o of obs) {
     o.y += dy;
     // movers switch side when they come close (telegraphed by blinking)
-    if (o.mover && !o.switched && o.y > pyy - 230 * U) { o.switched = true; o.side = -o.side; o.slide = 0; tone(300, 0.06, 'square', 0.03); }
+    if (o.mover && !o.switched && o.y > pyy - o.sw) { o.switched = true; if (!o.fake) { o.side = -o.side; o.slide = 0; tone(300, 0.06, 'square', 0.03); } }
     if (o.slide !== undefined && o.slide < 1) o.slide = Math.min(1, o.slide + dt / 0.18);
     if (o.dead) continue;
     // collision
     const cx = obsX(o), top = o.y - o.h, bot = o.y;
     const nx = Math.max(cx - lw / 2, Math.min(px, cx + lw / 2)), ny = Math.max(top, Math.min(pyy, bot));
     if ((px - nx) ** 2 + (pyy - ny) ** 2 < (r * 0.82) ** 2) {
-      if (feverT > 0) { o.dead = true; score += 2; burst(cx, o.y - o.h / 2, 18, [255, 90, 122], 260); sfx.smash(); shake = 0.25; buzz(15); continue; }
-      return die();
+      if (feverT > 0) { o.dead = true; burst(cx, o.y - o.h / 2, 18, [255, 90, 122], 260); sfx.smash(); shake = 0.25; buzz(15); continue; }
+      killer = o; return die();
     }
     // near miss: flipped away just before the block reached you
     if (!o.reached && bot >= pyy - r) {
       o.reached = true;
       if (o.side !== side && t - lastFlip < 0.22 && flips > 0) {
-        combo++; const b = Math.min(combo, 5); score += b;
+        combo++; gems++; bestCombo = Math.max(bestCombo, combo);
         pop(combo > 1 ? `CLOSE x${combo}` : 'CLOSE!', px, pyy - 34 * U, '#ffd54a', 16 + Math.min(combo, 5) * 2);
         sfx.close(combo); buzz(12);
       }
@@ -278,10 +290,10 @@ function update(dt) {
   for (const g of gemList) {
     g.y += dy;
     if (!g.got && Math.abs(g.y - pyy) < r * 1.9 && Math.abs(laneX(g.side) - px) < r * 2) {
-      g.got = true; gems++; score += 1;
+      g.got = true; gems++;
       burst(laneX(g.side), g.y, 10, [255, 213, 74], 160, 0.4);
       sfx.gem(gems % 13);
-      if (feverT <= 0) { fever = Math.min(1, fever + 0.125); if (fever >= 1) startFever(); }
+      if (feverT <= 0) { fever = Math.min(1, fever + 0.0625); if (fever >= 1) startFever(); }
     }
   }
   gemList = gemList.filter(g => g.y < H + 30 && !g.got);
@@ -289,8 +301,8 @@ function update(dt) {
   // miss streak resets combo slowly: if no close call in 3s
   if (t - lastFlip > 3 && combo > 0) combo = 0;
 
-  // level up every 12 obstacles dodged
-  const nl = 1 + Math.floor(passedN / 12);
+  // level up every 10 obstacles dodged
+  const nl = 1 + Math.floor(passedN / 10);
   if (nl > level) { level = nl; sfx.level(); pop(`LEVEL ${level}`, W / 2, H * 0.4, '#ffffff', 30); hue = (hue + 47) % 360; buzz(25); }
 }
 function obsX(o) {
@@ -299,14 +311,14 @@ function obsX(o) {
   const from = laneX(-o.side), e = 1 - Math.pow(1 - o.slide, 3);
   return from + (to - from) * e;
 }
-function startFever() { feverT = 4; sfx.fever(); pop('FEVER!', W / 2, H * 0.45, '#ff5ab0', 34); buzz([20, 40, 20]); }
+function startFever() { feverT = 2.5; sfx.fever(); pop('FEVER!', W / 2, H * 0.45, '#ff5ab0', 34); buzz([20, 40, 20]); }
 
 function die() {
   state = 'over'; deathT = 0; shake = 0.6; sfx.die(); buzz([40, 30, 80]);
   burst(px, playerY(), 40, skinRGB(), 320, 0.9);
   bank += gems; store.set('gems', bank);
   if (score > best) { best = score; newBest = true; store.set('best', best); }
-  overTapLock = performance.now() + 550;
+  overTapLock = performance.now() + 380;
 }
 
 // ---------- draw ----------
@@ -340,6 +352,9 @@ function drawObs() {
     const cx = obsX(o), x = cx - lw / 2, y = o.y - o.h;
     let col = feverT > 0 ? '255,140,200' : '255,90,122';
     if (o.mover && !o.switched) { const blink = Math.sin(t * 22) > 0; col = blink ? '255,213,74' : '255,90,122'; }
+    let ga = 1;
+    if (o.ghost) { col = '180,120,255'; ga = Math.max(0.05, Math.min(1, (o.y - (playerY() - 330 * U)) / (70 * U))); }
+    ctx.globalAlpha = ga;
     ctx.fillStyle = `rgba(${col},0.18)`; rr(x - 5 * U, y - 5 * U, lw + 10 * U, o.h + 10 * U, 10 * U); ctx.fill();
     ctx.fillStyle = `rgba(${col},1)`; rr(x, y, lw, o.h, 7 * U); ctx.fill();
     // spikes facing the beam
@@ -353,6 +368,7 @@ function drawObs() {
     ctx.fill();
     ctx.fillStyle = 'rgba(255,255,255,0.25)'; rr(x + 5 * U, y + 4 * U, lw * 0.35, 4 * U, 2 * U); ctx.fill();
     if (o.mover && !o.switched) text('⇄', cx, o.y - o.h / 2, 18, '#1a0d20');
+    ctx.globalAlpha = 1;
   }
 }
 
@@ -392,7 +408,7 @@ function drawHUD() {
   // fever meter
   const mw = 150 * U, mh = 7 * U, mx = W / 2 - mw / 2, my = top + 58 * U;
   ctx.fillStyle = 'rgba(255,255,255,0.12)'; rr(mx, my, mw, mh, mh / 2); ctx.fill();
-  const f = feverT > 0 ? feverT / 4 : fever;
+  const f = feverT > 0 ? feverT / 2.5 : fever;
   ctx.fillStyle = feverT > 0 ? '#ff5ab0' : '#ffd54a'; rr(mx, my, Math.max(mh, mw * f), mh, mh / 2); ctx.fill();
   text(`◆ ${gems}`, 18 * U, top + 10 * U, 16, '#ffd54a', 'left');
   text(`LV ${level}`, W - 18 * U, top + 10 * U, 16, 'rgba(255,255,255,0.7)', 'right');
@@ -420,8 +436,8 @@ function drawMenu() {
   px += (laneX(demoSide) - px) * 0.18;
   drawPlayer(px, H * 0.42 + bob);
   text('Tap to flip sides. Dodge the spikes.', W / 2, H * 0.51, 15, 'rgba(255,255,255,0.75)', 'center', 600);
-  text('Flip late for CLOSE bonuses · Fill ◆ for FEVER', W / 2, H * 0.51 + 22 * U, 13, 'rgba(255,255,255,0.5)', 'center', 600);
-  text(`BEST ${best}`, W / 2 - 70 * U, H * 0.585, 17, '#ffffff');
+  text('Yellow blinkers may switch. Purple ones hide.', W / 2, H * 0.51 + 22 * U, 13, 'rgba(255,255,255,0.5)', 'center', 600);
+  text(`BEST ${best}`, W / 2 - 70 * U, H * 0.585, 17, '#ffffff'); { const bm = medalFor(best); if (bm) text('●', W / 2 - 130 * U, H * 0.585, 18, bm.col); }
   text(`◆ ${bank}`, W / 2 + 70 * U, H * 0.585, 17, '#ffd54a');
 
   // skins row
@@ -447,24 +463,48 @@ function drawMenu() {
   text(muted ? '🔇' : '🔊', btnMute.x + 20 * U, btnMute.y + 20 * U, 22, '#fff');
 }
 
+const MEDALS = [
+  { at: 100, name: 'PLATINUM', col: '#c9f6ff' },
+  { at: 50, name: 'GOLD', col: '#ffd54a' },
+  { at: 25, name: 'SILVER', col: '#d6dbe6' },
+  { at: 10, name: 'BRONZE', col: '#e0915a' },
+];
+function medalFor(sc) { return MEDALS.find(m => sc >= m.at) || null; }
+function drawMedal(m, cx, cy, r) {
+  ctx.fillStyle = m ? m.col : 'rgba(255,255,255,0.08)';
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill();
+  ctx.strokeStyle = m ? 'rgba(0,0,0,0.25)' : 'rgba(255,255,255,0.15)'; ctx.lineWidth = 3 * U;
+  ctx.beginPath(); ctx.arc(cx, cy, r * 0.72, 0, 7); ctx.stroke();
+  if (m) { ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.beginPath(); ctx.arc(cx - r * 0.3, cy - r * 0.3, r * 0.18, 0, 7); ctx.fill(); }
+  else text('?', cx, cy, 22, 'rgba(255,255,255,0.3)');
+}
 function drawOver() {
   const k = Math.min(1, deathT * 4);
+  ctx.fillStyle = `rgba(3,4,14,${0.55 * k})`; ctx.fillRect(0, 0, W, H);
   ctx.globalAlpha = k;
-  const y = H * 0.24, h = 300 * U;
-  panel(y, h);
-  text(newBest ? 'NEW BEST!' : 'CRASHED', W / 2, y + 36 * U, 24, newBest ? '#ffd54a' : '#ff5a7a');
-  text(String(score), W / 2, y + 100 * U, 72, '#ffffff', 'center', 900);
-  text(`BEST ${best}`, W / 2, y + 152 * U, 16, 'rgba(255,255,255,0.7)');
-  text(`+◆ ${gems}   (total ${bank})`, W / 2, y + 180 * U, 16, '#ffd54a');
-  // next unlock nudge
-  const next = SKINS.findIndex((s, i) => !owned.includes(i));
-  if (next >= 0) {
-    const need = SKINS[next].cost - bank;
-    text(need > 0 ? `${need} ◆ more to unlock ${SKINS[next].name}` : `You can unlock ${SKINS[next].name}!`, W / 2, y + 210 * U, 13, 'rgba(255,255,255,0.6)', 'center', 600);
-  } else if (best > 0 && !newBest) {
-    text(`${best - score + 1} more to beat your best`, W / 2, y + 210 * U, 13, 'rgba(255,255,255,0.6)', 'center', 600);
+  const y = H * 0.2, h = 330 * U;
+  const { x, w } = panel(y, h);
+  text(newBest ? 'NEW BEST!' : 'CRASHED', W / 2, y + 32 * U, 22, newBest ? '#ffd54a' : '#ff5a7a');
+  const m = medalFor(score);
+  drawMedal(m, x + w * 0.27, y + 105 * U, 38 * U);
+  text(m ? m.name : 'NO MEDAL', x + w * 0.27, y + 160 * U, 11, m ? m.col : 'rgba(255,255,255,0.4)', 'center', 800);
+  text('SCORE', x + w * 0.7, y + 66 * U, 11, 'rgba(255,255,255,0.5)', 'center', 700);
+  text(String(score), x + w * 0.7, y + 96 * U, 44, '#ffffff', 'center', 900);
+  text('BEST', x + w * 0.7, y + 128 * U, 11, 'rgba(255,255,255,0.5)', 'center', 700);
+  text(String(best), x + w * 0.7, y + 150 * U, 24, '#ffffff', 'center', 900);
+  text(`+◆ ${gems}   ·   best combo x${bestCombo}`, W / 2, y + 196 * U, 14, '#ffd54a', 'center', 700);
+  // the hook: what's just out of reach
+  let nudge = '';
+  const nextM = [...MEDALS].reverse().find(mm => score < mm.at);
+  if (!newBest && prevBest > 0 && prevBest - score <= 3) nudge = `SO CLOSE! ${prevBest - score + 1} more to beat your best`;
+  else if (nextM && nextM.at - score <= 5) nudge = `Only ${nextM.at - score} away from ${nextM.name}`;
+  else if (nextM) nudge = `${nextM.name} medal at ${nextM.at}`;
+  else {
+    const ns = SKINS.findIndex((sk, i) => !owned.includes(i));
+    if (ns >= 0) nudge = `${Math.max(0, SKINS[ns].cost - bank)} ◆ more to unlock ${SKINS[ns].name}`;
   }
-  if (deathT > 0.55) text('TAP TO RETRY', W / 2, y + 255 * U, 22 * (1 + 0.05 * Math.sin(t * 6)), '#5ee7ff');
+  text(nudge, W / 2, y + 226 * U, 13, 'rgba(255,255,255,0.75)', 'center', 700);
+  if (performance.now() >= overTapLock) text('TAP TO RETRY', W / 2, y + 282 * U, 22 * (1 + 0.05 * Math.sin(t * 6)), '#5ee7ff');
   btnMenu = button('MENU', W / 2, y + h + 44 * U, 120 * U, 42 * U, 'rgba(255,255,255,0.12)', '#ffffff');
   ctx.globalAlpha = 1;
 }
@@ -502,7 +542,7 @@ function frame(now) {
 }
 px = laneX(-1);
 requestAnimationFrame(frame);
-window.__game = { get state() { return state; }, start, flip, update, draw, get score() { return score; }, get obs() { return obs; }, get side() { return side; }, get level() { return level; }, get speed() { return speed; }, playerY, R, obsX };
+window.__game = { get state() { return state; }, start, flip, update, draw, get score() { return score; }, get obs() { return obs; }, get killer() { return killer; }, get side() { return side; }, get level() { return level; }, get speed() { return speed; }, playerY, R, obsX };
 })();
 </script>
 </body>
