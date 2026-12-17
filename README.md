@@ -7,6 +7,6 @@ One-tap Android arcade game. Your orb races up a neon beam — tap to flip it to
 - Blocks that blink yellow **switch sides** — watch for them
 - Gems carry over between runs and unlock new orb skins
 
-**Download APK:** https://github.com/rentschlerm/flip-rush/releases/latest/download/FlipRush.apk
+**Download APK:** https://github.com/rentschlerm/flip_rush/releases/latest/download/FlipRush.apk
 
 Every push to `main` rebuilds the APK via GitHub Actions and updates the `latest` release.
