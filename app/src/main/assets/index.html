@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Flip Rush</title>
+<meta name="claude:search" content="Flip Rush is a one-tap mobile arcade game. Tap to flip a glowing orb from one side of a neon beam to the other, dodging spiked blocks, grabbing gems and chaining close-call combos into a fever mode. Dark neon look with unlockable orb skins. An endless runner / hyper-casual tap game.">
+<style>
+  html,body{margin:0;height:100%;background:#070a1c;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+"use strict";
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, U = 1; // U = layout unit (scales with screen)
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2.5);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  U = Math.min(W / 400, H / 760);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- storage ----------
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('fliprush_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('fliprush_' + k, JSON.stringify(v)); } catch (e) {} }
+};
+let best = store.get('best', 0);
+let bank = store.get('gems', 0);
+let owned = store.get('owned', [0]);
+let skinIdx = store.get('skin', 0);
+let muted = store.get('muted', false);
+let plays = store.get('plays', 0);
+
+const SKINS = [
+  { name: 'Spark',   cost: 0,   core: '#ffffff', glow: '#5ee7ff', trail: [94, 231, 255] },
+  { name: 'Ember',   cost: 40,  core: '#fff3d6', glow: '#ff8a3d', trail: [255, 138, 61] },
+  { name: 'Mint',    cost: 80,  core: '#eafff4', glow: '#3dffa8', trail: [61, 255, 168] },
+  { name: 'Blush',   cost: 150, core: '#fff0f6', glow: '#ff5ab0', trail: [255, 90, 176] },
+  { name: 'Solar',   cost: 250, core: '#fffbe0', glow: '#ffd54a', trail: [255, 213, 74] },
+  { name: 'Prism',   cost: 400, core: '#ffffff', glow: 'rainbow', trail: null },
+];
+
+// ---------- audio ----------
+let ac = null;
+function audio() { if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (ac && ac.state === 'suspended') ac.resume(); }
+function tone(f, d, type = 'sine', v = 0.12, slide = 0) {
+  if (muted || !ac) return;
+  const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, f + slide), t + d);
+  g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+  o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + d + 0.02);
+}
+const sfx = {
+  flip(side) { tone(side > 0 ? 520 : 440, 0.07, 'triangle', 0.08, 120); },
+  gem(n) { tone(880 + Math.min(n, 12) * 40, 0.09, 'sine', 0.1, 300); },
+  close(c) { tone(660 + c * 60, 0.12, 'square', 0.05, 400); },
+  fever() { [0, 1, 2, 3].forEach(i => setTimeout(() => tone(500 + i * 180, 0.12, 'sawtooth', 0.05), i * 60)); },
+  smash() { tone(180, 0.12, 'square', 0.06, -100); },
+  level() { tone(700, 0.1, 'triangle', 0.08); setTimeout(() => tone(1050, 0.15, 'triangle', 0.08), 90); },
+  die() { tone(300, 0.5, 'sawtooth', 0.12, -260); },
+  ui() { tone(600, 0.05, 'triangle', 0.06); },
+};
+function buzz(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} }
+
+// ---------- game state ----------
+let state = 'menu'; // menu | play | over | paused
+let t = 0, speed = 0, dist = 0, score = 0, gems = 0, combo = 0, level = 1;
+let side = -1, px = 0, flipT = 1, lastFlip = -9, flips = 0;
+let fever = 0, feverT = 0, shake = 0, deathT = 0, newBest = false, hue = 200;
+let obs = [], gemList = [], parts = [], pops = [], trail = [], stars = [];
+let nextSpawn = 0, lastPattern = '', overTapLock = 0, passedN = 0;
+
+const laneOff = () => Math.min(W * 0.2, 82 * U);
+const laneX = s => W / 2 + s * laneOff();
+const playerY = () => H * 0.74;
+const R = () => 13 * U;
+
+for (let i = 0; i < 60; i++) stars.push({ x: Math.random(), y: Math.random(), z: 0.3 + Math.random() * 0.7 });
+
+function reset() {
+  t = 0; dist = 0; score = 0; gems = 0; combo = 0; level = 1;
+  speed = 330 * U; side = -1; px = laneX(-1); flipT = 1; lastFlip = -9; flips = 0;
+  fever = 0; feverT = 0; shake = 0; newBest = false; hue = 200;
+  obs = []; gemList = []; parts = []; pops = []; trail = [];
+  nextSpawn = H * 0.45; lastPattern = ''; passedN = 0;
+}
+
+// ---------- spawning ----------
+function gapFor() { return Math.max(150 * U, (225 - level * 8) * U); }
+function addBlock(y, s, opts = {}) {
+  obs.push(Object.assign({ y, side: s, h: (44 + Math.random() * 26) * U, passed: false, dead: false, mover: false, switched: false }, opts));
+}
+function addGem(y, s) { gemList.push({ y, side: s, got: false, ph: Math.random() * 6 }); }
+
+function spawnPattern(y) {
+  // y is the top-of-screen spawn coordinate (negative = above screen)
+  const g = gapFor();
+  const pool = ['single', 'single', 'zig', 'gemrun'];
+  if (level >= 2) pool.push('mover', 'zig');
+  if (level >= 3) pool.push('stair', 'mover');
+  if (level >= 4) pool.push('tight');
+  let p = pool[(Math.random() * pool.length) | 0];
+  if (p === lastPattern && p !== 'single') p = 'single';
+  lastPattern = p;
+  const s0 = Math.random() < 0.5 ? -1 : 1;
+  let used = 0;
+  switch (p) {
+    case 'single':
+      addBlock(y, s0); if (Math.random() < 0.6) addGem(y, -s0); used = g; break;
+    case 'zig': {
+      const n = 3 + Math.min(3, level >> 1);
+      for (let i = 0; i < n; i++) { const s = i % 2 ? -s0 : s0; addBlock(y - i * g, s); if (i % 2 === 0) addGem(y - i * g, -s); }
+      used = n * g; break;
+    }
+    case 'gemrun':
+      addBlock(y, s0, { h: 160 * U });
+      for (let i = 0; i < 5; i++) addGem(y - 40 * U + i * 32 * U, -s0);
+      used = 160 * U + g; break;
+    case 'mover':
+      addBlock(y, s0, { mover: true }); addGem(y - g * 0.5, s0); used = g * 1.3; break;
+    case 'stair':
+      for (let i = 0; i < 3; i++) addBlock(y - i * g * 0.75, s0, { h: 50 * U });
+      addBlock(y - 1.5 * g - g, -s0); addGem(y - 1.5 * g * 0.75, -s0);
+      used = 1.5 * g + 2 * g; break;
+    case 'tight':
+      for (let i = 0; i < 4; i++) addBlock(y - i * g * 0.86, i % 2 ? -s0 : s0, { h: 40 * U });
+      used = 4 * g * 0.86; break;
+  }
+  return used;
+}
+
+// ---------- input ----------
+function tap(x, y) {
+  audio();
+  if (state === 'play') { flip(); return; }
+  if (state === 'menu') { menuTap(x, y); return; }
+  if (state === 'over') {
+    if (performance.now() < overTapLock) return;
+    if (hit(btnMenu, x, y)) { sfx.ui(); state = 'menu'; return; }
+    start(); return;
+  }
+  if (state === 'paused') {
+    if (hit(btnMenu, x, y)) { sfx.ui(); state = 'menu'; return; }
+    state = 'play'; return;
+  }
+}
+function flip() {
+  side = -side; flipT = 0; lastFlip = t; flips++;
+  sfx.flip(side); buzz(8);
+  for (let i = 0; i < 5; i++) burst(px, playerY(), 1, skinRGB(), 120);
+}
+cv.addEventListener('touchstart', e => { e.preventDefault(); const p = e.changedTouches[0]; tap(p.clientX, p.clientY); }, { passive: false });
+cv.addEventListener('mousedown', e => tap(e.clientX, e.clientY));
+window.addEventListener('keydown', e => { if (e.code === 'Space' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') { e.preventDefault(); tap(-1, -1); } if (e.code === 'Escape') window.onBack(); });
+window.onBack = () => {
+  if (state === 'play') { state = 'paused'; return true; }
+  if (state === 'paused' || state === 'over') { state = 'menu'; return true; }
+  return false;
+};
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play') state = 'paused'; });
+
+function start() { reset(); state = 'play'; plays++; store.set('plays', plays); sfx.ui(); }
+
+// ---------- UI helpers ----------
+const hit = (b, x, y) => b && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+let btnPlay = null, btnMenu = null, btnMute = null, skinBtns = [];
+
+function menuTap(x, y) {
+  if (hit(btnMute, x, y)) { muted = !muted; store.set('muted', muted); sfx.ui(); return; }
+  for (const b of skinBtns) {
+    if (hit(b, x, y)) {
+      const s = SKINS[b.i];
+      if (owned.includes(b.i)) { skinIdx = b.i; store.set('skin', skinIdx); sfx.ui(); }
+      else if (bank >= s.cost) { bank -= s.cost; owned.push(b.i); skinIdx = b.i; store.set('gems', bank); store.set('owned', owned); store.set('skin', skinIdx); sfx.level(); buzz(30); }
+      else { tone(200, 0.12, 'square', 0.05); }
+      return;
+    }
+  }
+  start();
+}
+
+function skinRGB() {
+  const s = SKINS[skinIdx];
+  if (s.trail) return s.trail;
+  const c = hsl2rgb((t * 120) % 360, 1, 0.6); return c;
+}
+function skinGlow() { const s = SKINS[skinIdx]; return s.glow === 'rainbow' ? `hsl(${(t * 120) % 360},100%,62%)` : s.glow; }
+function hsl2rgb(h, s, l) {
+  h /= 360; const f = n => { const k = (n + h * 12) % 12, a = s * Math.min(l, 1 - l); return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))); };
+  return [f(0), f(8), f(4)];
+}
+
+// ---------- particles ----------
+function burst(x, y, n, rgb, sp, life = 0.5) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = (0.3 + Math.random()) * sp * U;
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life, max: life, rgb, r: (1.5 + Math.random() * 2.5) * U });
+  }
+}
+function pop(text, x, y, color, size = 18) { pops.push({ text, x, y, color, size, life: 0.9 }); }
+
+// ---------- update ----------
+function update(dt) {
+  t += dt;
+  for (const s of stars) { s.y += dt * (state === 'play' ? speed : 60 * U) * s.z * 0.25 / H; if (s.y > 1) { s.y -= 1; s.x = Math.random(); } }
+  parts = parts.filter(p => (p.life -= dt) > 0);
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.96; p.vy *= 0.96; }
+  pops = pops.filter(p => (p.life -= dt) > 0);
+  for (const p of pops) p.y -= 40 * U * dt;
+  shake = Math.max(0, shake - dt * 3);
+
+  if (state === 'over') { deathT += dt; return; }
+  if (state !== 'play') { px = laneX(side); return; }
+
+  // speed curve: quick ramp, then slow creep
+  const target = (330 + Math.min(level - 1, 12) * 32) * U;
+  speed += (target - speed) * Math.min(1, dt * 1.5);
+  const sp = speed * (feverT > 0 ? 1.35 : 1);
+  const dy = sp * dt;
+  dist += dy;
+
+  // flip animation
+  flipT = Math.min(1, flipT + dt / 0.11);
+  const from = laneX(-side), to = laneX(side);
+  const e = 1 - Math.pow(1 - flipT, 3);
+  px = from + (to - from) * e;
+
+  // trail
+  trail.push({ x: px, y: playerY() });
+  if (trail.length > 14) trail.shift();
+  for (const p of trail) p.y += dy;
+
+  // fever
+  if (feverT > 0) { feverT -= dt; if (feverT <= 0) { feverT = 0; fever = 0; } }
+
+  // spawn
+  nextSpawn -= dy;
+  while (nextSpawn <= 0) { nextSpawn += spawnPattern(-80 * U + nextSpawn); }
+
+  const pyy = playerY(), r = R(), lw = laneOff() * 0.9;
+  for (const o of obs) {
+    o.y += dy;
+    // movers switch side when they come close (telegraphed by blinking)
+    if (o.mover && !o.switched && o.y > pyy - 230 * U) { o.switched = true; o.side = -o.side; o.slide = 0; tone(300, 0.06, 'square', 0.03); }
+    if (o.slide !== undefined && o.slide < 1) o.slide = Math.min(1, o.slide + dt / 0.18);
+    if (o.dead) continue;
+    // collision
+    const cx = obsX(o), top = o.y - o.h, bot = o.y;
+    const nx = Math.max(cx - lw / 2, Math.min(px, cx + lw / 2)), ny = Math.max(top, Math.min(pyy, bot));
+    if ((px - nx) ** 2 + (pyy - ny) ** 2 < (r * 0.82) ** 2) {
+      if (feverT > 0) { o.dead = true; score += 2; burst(cx, o.y - o.h / 2, 18, [255, 90, 122], 260); sfx.smash(); shake = 0.25; buzz(15); continue; }
+      return die();
+    }
+    // near miss: flipped away just before the block reached you
+    if (!o.reached && bot >= pyy - r) {
+      o.reached = true;
+      if (o.side !== side && t - lastFlip < 0.22 && flips > 0) {
+        combo++; const b = Math.min(combo, 5); score += b;
+        pop(combo > 1 ? `CLOSE x${combo}` : 'CLOSE!', px, pyy - 34 * U, '#ffd54a', 16 + Math.min(combo, 5) * 2);
+        sfx.close(combo); buzz(12);
+      }
+    }
+    if (!o.passed && top > pyy + r) { o.passed = true; score += 1; passedN++; }
+  }
+  obs = obs.filter(o => o.y - o.h < H + 40 * U && !(o.dead && o.y > H));
+
+  for (const g of gemList) {
+    g.y += dy;
+    if (!g.got && Math.abs(g.y - pyy) < r * 1.9 && Math.abs(laneX(g.side) - px) < r * 2) {
+      g.got = true; gems++; score += 1;
+      burst(laneX(g.side), g.y, 10, [255, 213, 74], 160, 0.4);
+      sfx.gem(gems % 13);
+      if (feverT <= 0) { fever = Math.min(1, fever + 0.125); if (fever >= 1) startFever(); }
+    }
+  }
+  gemList = gemList.filter(g => g.y < H + 30 && !g.got);
+
+  // miss streak resets combo slowly: if no close call in 3s
+  if (t - lastFlip > 3 && combo > 0) combo = 0;
+
+  // level up every 12 obstacles dodged
+  const nl = 1 + Math.floor(passedN / 12);
+  if (nl > level) { level = nl; sfx.level(); pop(`LEVEL ${level}`, W / 2, H * 0.4, '#ffffff', 30); hue = (hue + 47) % 360; buzz(25); }
+}
+function obsX(o) {
+  const to = laneX(o.side);
+  if (o.slide === undefined || o.slide >= 1) return to;
+  const from = laneX(-o.side), e = 1 - Math.pow(1 - o.slide, 3);
+  return from + (to - from) * e;
+}
+function startFever() { feverT = 4; sfx.fever(); pop('FEVER!', W / 2, H * 0.45, '#ff5ab0', 34); buzz([20, 40, 20]); }
+
+function die() {
+  state = 'over'; deathT = 0; shake = 0.6; sfx.die(); buzz([40, 30, 80]);
+  burst(px, playerY(), 40, skinRGB(), 320, 0.9);
+  bank += gems; store.set('gems', bank);
+  if (score > best) { best = score; newBest = true; store.set('best', best); }
+  overTapLock = performance.now() + 550;
+}
+
+// ---------- draw ----------
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function text(s, x, y, size, color, align = 'center', weight = 800) {
+  ctx.font = `${weight} ${Math.round(size * U)}px system-ui,-apple-system,Roboto,sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+
+function drawBG() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  const h2 = feverT > 0 ? 320 : hue;
+  g.addColorStop(0, `hsl(${h2},55%,9%)`); g.addColorStop(1, `hsl(${(h2 + 40) % 360},60%,4%)`);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (const s of stars) { ctx.fillStyle = `rgba(255,255,255,${0.15 + s.z * 0.35})`; ctx.fillRect(s.x * W, s.y * H, 1.5 * s.z * U + 0.5, 6 * s.z * U); }
+  // center beam
+  const bx = W / 2, pulse = 0.5 + 0.5 * Math.sin(t * 4);
+  const beam = feverT > 0 ? '255,90,176' : '120,200,255';
+  ctx.fillStyle = `rgba(${beam},${0.06 + pulse * 0.04})`; ctx.fillRect(bx - 10 * U, 0, 20 * U, H);
+  ctx.fillStyle = `rgba(${beam},0.55)`; ctx.fillRect(bx - 1.5 * U, 0, 3 * U, H);
+  // lane guides
+  ctx.fillStyle = 'rgba(255,255,255,0.04)';
+  ctx.fillRect(laneX(-1) - laneOff() * 0.45, 0, laneOff() * 0.9, H);
+  ctx.fillRect(laneX(1) - laneOff() * 0.45, 0, laneOff() * 0.9, H);
+}
+
+function drawObs() {
+  const lw = laneOff() * 0.9;
+  for (const o of obs) {
+    if (o.dead) continue;
+    const cx = obsX(o), x = cx - lw / 2, y = o.y - o.h;
+    let col = feverT > 0 ? '255,140,200' : '255,90,122';
+    if (o.mover && !o.switched) { const blink = Math.sin(t * 22) > 0; col = blink ? '255,213,74' : '255,90,122'; }
+    ctx.fillStyle = `rgba(${col},0.18)`; rr(x - 5 * U, y - 5 * U, lw + 10 * U, o.h + 10 * U, 10 * U); ctx.fill();
+    ctx.fillStyle = `rgba(${col},1)`; rr(x, y, lw, o.h, 7 * U); ctx.fill();
+    // spikes facing the beam
+    const dir = o.side < 0 ? 1 : -1, ex = o.side < 0 ? x + lw : x;
+    ctx.beginPath();
+    const n = Math.max(2, Math.round(o.h / (14 * U)));
+    for (let i = 0; i < n; i++) {
+      const sy = y + (i + 0.5) * o.h / n;
+      ctx.moveTo(ex, sy - o.h / n / 2 + 1); ctx.lineTo(ex + dir * 9 * U, sy); ctx.lineTo(ex, sy + o.h / n / 2 - 1);
+    }
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.25)'; rr(x + 5 * U, y + 4 * U, lw * 0.35, 4 * U, 2 * U); ctx.fill();
+    if (o.mover && !o.switched) text('⇄', cx, o.y - o.h / 2, 18, '#1a0d20');
+  }
+}
+
+function drawGems() {
+  for (const g of gemList) {
+    const x = laneX(g.side), y = g.y, s = 8 * U * (1 + 0.12 * Math.sin(t * 6 + g.ph));
+    ctx.fillStyle = 'rgba(255,213,74,0.2)'; ctx.beginPath(); ctx.arc(x, y, s * 2, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffd54a'; ctx.beginPath(); ctx.moveTo(x, y - s * 1.3); ctx.lineTo(x + s, y); ctx.lineTo(x, y + s * 1.3); ctx.lineTo(x - s, y); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fff6cf'; ctx.beginPath(); ctx.moveTo(x, y - s * 1.3); ctx.lineTo(x + s * 0.4, y - s * 0.2); ctx.lineTo(x, y); ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawPlayer(x, y, scale = 1) {
+  const r = R() * scale, rgb = skinRGB();
+  for (let i = 0; i < trail.length && state === 'play'; i++) {
+    const p = trail[i], a = i / trail.length;
+    ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a * 0.35})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, r * (0.3 + a * 0.6), 0, 7); ctx.fill();
+  }
+  const squash = state === 'play' ? 1 + 0.35 * Math.sin(Math.min(1, flipT) * Math.PI) : 1;
+  ctx.save(); ctx.translate(x, y); ctx.scale(squash, 1 / squash);
+  ctx.fillStyle = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.22)`; ctx.beginPath(); ctx.arc(0, 0, r * 2.1, 0, 7); ctx.fill();
+  ctx.fillStyle = skinGlow(); ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.fill();
+  ctx.fillStyle = SKINS[skinIdx].core; ctx.beginPath(); ctx.arc(0, 0, r * 0.55, 0, 7); ctx.fill();
+  if (feverT > 0) { ctx.strokeStyle = `rgba(255,90,176,${0.5 + 0.5 * Math.sin(t * 20)})`; ctx.lineWidth = 3 * U; ctx.beginPath(); ctx.arc(0, 0, r * 1.6, 0, 7); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawParts() {
+  for (const p of parts) { const a = p.life / p.max; ctx.fillStyle = `rgba(${p.rgb[0]},${p.rgb[1]},${p.rgb[2]},${a})`; ctx.fillRect(p.x - p.r / 2, p.y - p.r / 2, p.r, p.r); }
+  for (const p of pops) { ctx.globalAlpha = Math.min(1, p.life * 2); text(p.text, p.x, p.y, p.size, p.color); ctx.globalAlpha = 1; }
+}
+
+function drawHUD() {
+  const top = Math.max(18, H * 0.06);
+  text(String(score), W / 2, top + 22 * U, 52, '#ffffff', 'center', 900);
+  // fever meter
+  const mw = 150 * U, mh = 7 * U, mx = W / 2 - mw / 2, my = top + 58 * U;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; rr(mx, my, mw, mh, mh / 2); ctx.fill();
+  const f = feverT > 0 ? feverT / 4 : fever;
+  ctx.fillStyle = feverT > 0 ? '#ff5ab0' : '#ffd54a'; rr(mx, my, Math.max(mh, mw * f), mh, mh / 2); ctx.fill();
+  text(`◆ ${gems}`, 18 * U, top + 10 * U, 16, '#ffd54a', 'left');
+  text(`LV ${level}`, W - 18 * U, top + 10 * U, 16, 'rgba(255,255,255,0.7)', 'right');
+}
+
+function panel(y, h) {
+  const w = Math.min(W - 40 * U, 340 * U), x = W / 2 - w / 2;
+  ctx.fillStyle = 'rgba(8,10,30,0.78)'; rr(x, y, w, h, 18 * U); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 1.5; ctx.stroke();
+  return { x, w };
+}
+function button(label, cx, cy, w, h, fill, color = '#0b1026') {
+  const b = { x: cx - w / 2, y: cy - h / 2, w, h };
+  ctx.fillStyle = fill; rr(b.x, b.y, w, h, h / 2); ctx.fill();
+  text(label, cx, cy + 1, 18, color);
+  return b;
+}
+
+function drawMenu() {
+  const bob = Math.sin(t * 2.5) * 6 * U;
+  text('FLIP', W / 2, H * 0.17, 64, '#ffffff', 'center', 900);
+  text('RUSH', W / 2, H * 0.17 + 56 * U, 64, '#5ee7ff', 'center', 900);
+  // demo orb bouncing between lanes
+  const demoSide = Math.sin(t * 1.6) > 0 ? 1 : -1;
+  px += (laneX(demoSide) - px) * 0.18;
+  drawPlayer(px, H * 0.42 + bob);
+  text('Tap to flip sides. Dodge the spikes.', W / 2, H * 0.51, 15, 'rgba(255,255,255,0.75)', 'center', 600);
+  text('Flip late for CLOSE bonuses · Fill ◆ for FEVER', W / 2, H * 0.51 + 22 * U, 13, 'rgba(255,255,255,0.5)', 'center', 600);
+  text(`BEST ${best}`, W / 2 - 70 * U, H * 0.585, 17, '#ffffff');
+  text(`◆ ${bank}`, W / 2 + 70 * U, H * 0.585, 17, '#ffd54a');
+
+  // skins row
+  skinBtns = [];
+  const n = SKINS.length, sz = Math.min(46 * U, (W - 40 * U) / n - 8 * U), gap = 8 * U;
+  const rowW = n * sz + (n - 1) * gap, sx = W / 2 - rowW / 2, sy = H * 0.64;
+  for (let i = 0; i < n; i++) {
+    const x = sx + i * (sz + gap), s = SKINS[i], own = owned.includes(i);
+    ctx.fillStyle = i === skinIdx ? 'rgba(94,231,255,0.25)' : 'rgba(255,255,255,0.07)';
+    rr(x, sy, sz, sz, 12 * U); ctx.fill();
+    if (i === skinIdx) { ctx.strokeStyle = '#5ee7ff'; ctx.lineWidth = 2; ctx.stroke(); }
+    ctx.globalAlpha = own ? 1 : 0.4;
+    ctx.fillStyle = s.glow === 'rainbow' ? `hsl(${(t * 120) % 360},100%,62%)` : s.glow;
+    ctx.beginPath(); ctx.arc(x + sz / 2, sy + sz / 2, sz * 0.24, 0, 7); ctx.fill();
+    ctx.globalAlpha = 1;
+    text(own ? s.name : `◆${s.cost}`, x + sz / 2, sy + sz + 11 * U, 10, own ? 'rgba(255,255,255,0.7)' : (bank >= s.cost ? '#ffd54a' : 'rgba(255,213,74,0.45)'), 'center', 700);
+    skinBtns.push({ x, y: sy, w: sz, h: sz, i });
+  }
+
+  const pulse = 1 + 0.04 * Math.sin(t * 5);
+  btnPlay = button('TAP TO PLAY', W / 2, H * 0.82, 210 * U * pulse, 56 * U * pulse, '#5ee7ff');
+  btnMute = { x: W - 54 * U, y: Math.max(14, H * 0.03), w: 40 * U, h: 40 * U };
+  text(muted ? '🔇' : '🔊', btnMute.x + 20 * U, btnMute.y + 20 * U, 22, '#fff');
+}
+
+function drawOver() {
+  const k = Math.min(1, deathT * 4);
+  ctx.globalAlpha = k;
+  const y = H * 0.24, h = 300 * U;
+  panel(y, h);
+  text(newBest ? 'NEW BEST!' : 'CRASHED', W / 2, y + 36 * U, 24, newBest ? '#ffd54a' : '#ff5a7a');
+  text(String(score), W / 2, y + 100 * U, 72, '#ffffff', 'center', 900);
+  text(`BEST ${best}`, W / 2, y + 152 * U, 16, 'rgba(255,255,255,0.7)');
+  text(`+◆ ${gems}   (total ${bank})`, W / 2, y + 180 * U, 16, '#ffd54a');
+  // next unlock nudge
+  const next = SKINS.findIndex((s, i) => !owned.includes(i));
+  if (next >= 0) {
+    const need = SKINS[next].cost - bank;
+    text(need > 0 ? `${need} ◆ more to unlock ${SKINS[next].name}` : `You can unlock ${SKINS[next].name}!`, W / 2, y + 210 * U, 13, 'rgba(255,255,255,0.6)', 'center', 600);
+  } else if (best > 0 && !newBest) {
+    text(`${best - score + 1} more to beat your best`, W / 2, y + 210 * U, 13, 'rgba(255,255,255,0.6)', 'center', 600);
+  }
+  if (deathT > 0.55) text('TAP TO RETRY', W / 2, y + 255 * U, 22 * (1 + 0.05 * Math.sin(t * 6)), '#5ee7ff');
+  btnMenu = button('MENU', W / 2, y + h + 44 * U, 120 * U, 42 * U, 'rgba(255,255,255,0.12)', '#ffffff');
+  ctx.globalAlpha = 1;
+}
+
+function drawPaused() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, 0, W, H);
+  text('PAUSED', W / 2, H * 0.4, 40, '#ffffff', 'center', 900);
+  text('Tap to resume', W / 2, H * 0.4 + 44 * U, 16, 'rgba(255,255,255,0.7)', 'center', 600);
+  btnMenu = button('MENU', W / 2, H * 0.6, 120 * U, 42 * U, 'rgba(255,255,255,0.12)', '#ffffff');
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake * 18 * U, (Math.random() - 0.5) * shake * 18 * U);
+  drawBG();
+  if (state !== 'menu') {
+    drawGems(); drawObs();
+    if (state !== 'over') drawPlayer(px, playerY());
+  }
+  drawParts();
+  ctx.restore();
+  if (state === 'play' || state === 'paused') drawHUD();
+  if (state === 'paused') drawPaused();
+  if (state === 'menu') drawMenu();
+  if (state === 'over') drawOver();
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  if (state !== 'paused') update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+px = laneX(-1);
+requestAnimationFrame(frame);
+window.__game = { get state() { return state; }, start, flip, update, draw, get score() { return score; }, get obs() { return obs; }, get side() { return side; }, get level() { return level; }, get speed() { return speed; }, playerY, R, obsX };
+})();
+</script>
+</body>
+</html>
